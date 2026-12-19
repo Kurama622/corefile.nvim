@@ -9,6 +9,8 @@ local M = {
   co = nil,
   progress = progress,
   pending = "",
+  console_tail = "",
+  console_state = nil,
   ansi_state = nil,
 }
 
@@ -223,30 +225,38 @@ local function flush_frame(view, raw)
   ansi.append_plain(view.frame.bufnr, view.ns, text, display_spans)
 end
 
-local function emit_progress(self, plain)
-  if plain == "" then
-    return
+local GDB_PROMPT = "(gdb) "
+
+local function filter_console_prompt(self, text)
+  local buf = self.console_tail .. text
+  self.console_tail = ""
+  local saw_prompt = false
+  while #buf >= #GDB_PROMPT and buf:sub(-#GDB_PROMPT) == GDB_PROMPT do
+    buf = buf:sub(1, #buf - #GDB_PROMPT)
+    saw_prompt = true
   end
-  local last_line = plain:match("([^\n]*)$") or ""
-  if last_line == "(gdb) " then
-    self.progress:emit({
-      kind = "end",
-      percentage = 100,
-      message = "",
-      title = "Done",
-    })
-  else
-    self.progress:emit({
-      kind = "report",
-      message = "",
-      title = "Loading",
-    })
+  if not saw_prompt then
+    for len = math.min(#GDB_PROMPT - 1, #buf), 1, -1 do
+      if buf:sub(-len) == GDB_PROMPT:sub(1, len) then
+        self.console_tail = buf:sub(-len)
+        buf = buf:sub(1, #buf - len)
+        break
+      end
+    end
   end
+  return buf, saw_prompt
 end
 
-local function write_console(self, view, text)
-  local segments = ansi.feed(self.ansi_state, text)
-  local plain = ansi.append(view.console.bufnr, view.ns, segments)
+local function write_console(self, view, text, saw_prompt)
+  if text ~= "" then
+    local segments = ansi.feed(self.ansi_state, text)
+    ansi.append_prompt(
+      view.console.bufnr,
+      view.ns,
+      segments,
+      self.console_state
+    )
+  end
   if self.mode == "console-cmd" then
     local line_count = vim.api.nvim_buf_line_count(view.console.bufnr)
     local last = vim.api.nvim_buf_get_lines(
@@ -259,8 +269,21 @@ local function write_console(self, view, text)
       line_count,
       #last,
     })
-  elseif self.mode == "console" then
-    emit_progress(self, plain)
+  elseif self.mode == "console" and (text ~= "" or saw_prompt) then
+    if saw_prompt then
+      self.progress:emit({
+        kind = "end",
+        percentage = 100,
+        message = "",
+        title = "Done",
+      })
+    else
+      self.progress:emit({
+        kind = "report",
+        message = "",
+        title = "Loading",
+      })
+    end
   end
 end
 
@@ -268,7 +291,8 @@ local function handle_console_text(self, view, text)
   if self.mode == "refresh" then
     return
   end
-  write_console(self, view, text)
+  local clean, saw_prompt = filter_console_prompt(self, text)
+  write_console(self, view, clean, saw_prompt)
 end
 
 local function process_stream(self, view, buffers)
@@ -368,6 +392,18 @@ function M:layout()
     ns = vim.api.nvim_create_namespace("corefile_ansi"),
   }
 
+  vim.bo[console.bufnr].buftype = "prompt"
+  vim.fn.prompt_setprompt(console.bufnr, GDB_PROMPT)
+  vim.fn.prompt_setcallback(console.bufnr, function(text)
+    self.mode = "console-cmd"
+    if self.console_state then
+      self.console_state.open = false
+    end
+    if self.job then
+      vim.fn.chansend(self.job, text .. "\n")
+    end
+  end)
+
   local console_component = Layout(
     {
       relative = { type = "win", id = source.winid },
@@ -405,15 +441,6 @@ function M:layout()
       watch_component:unmount()
     end)
   end
-
-  console:map("i", "<cr>", function()
-    self.mode = "console-cmd"
-    vim.api.nvim_buf_set_lines(console.bufnr, -1, -1, false, { "" })
-    local cmd = vim.api.nvim_get_current_line():gsub("%(gdb%)", "") .. "\n"
-    if self.job then
-      vim.fn.chansend(self.job, cmd)
-    end
-  end)
 
   console:map("n", "<cr>", function()
     self.mode = "refresh"
@@ -498,11 +525,13 @@ end
 function M:gdb_start(core)
   self.progress:start()
   local env_file = vim.fs.joinpath(vim.uv.cwd(), self.config_name)
-  local view = self:layout()
   self.mode = "console"
   self.pending = ""
+  self.console_tail = ""
+  self.console_state = { open = false }
   self.ansi_state = ansi.new()
   self.job_status = false
+  local view = self:layout()
 
   return coroutine.wrap(function()
     local co = assert(coroutine.running())

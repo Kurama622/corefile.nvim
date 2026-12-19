@@ -464,6 +464,43 @@ function M.append_plain(bufnr, ns, text, spans)
   end
 end
 
+function M.append_above_prompt(bufnr, ns, text, spans, state)
+  if text == "" then
+    return
+  end
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  local prompt_row = line_count - 1
+  local ends_nl = text:sub(-1) == "\n"
+  local parts = vim.split(text, "\n", { plain = true })
+  if ends_nl then
+    table.remove(parts)
+  end
+
+  local base_row, base_col
+  if state.open and line_count > 1 then
+    local row = prompt_row - 1
+    local line = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+      or ""
+    base_row = row
+    base_col = #line
+    vim.api.nvim_buf_set_text(bufnr, row, base_col, row, base_col, parts)
+  else
+    base_row = prompt_row
+    base_col = 0
+    vim.api.nvim_buf_set_lines(bufnr, prompt_row, prompt_row, false, parts)
+  end
+  state.open = not ends_nl
+  if spans and #spans > 0 then
+    apply_spans(bufnr, ns, base_row, base_col, text, spans)
+  end
+end
+
+function M.append_prompt(bufnr, ns, segments, state)
+  local text, spans = M.plain_and_spans(segments)
+  M.append_above_prompt(bufnr, ns, text, spans, state)
+  return text
+end
+
 function M.append(bufnr, ns, segments)
   local text, spans = M.plain_and_spans(segments)
   M.append_plain(bufnr, ns, text, spans)
